@@ -24,7 +24,7 @@ MODLAR = ["1: 3D SendInput (göreli)", "2: 3D DirectInput (göreli)",
 VARSAYILAN = {"mod": MODLAR[0], "benzerlik": 0.80, "kx": 1.0, "ky": 1.0,
               "adim": 0.8, "tolerans": 8, "bekle": 0.03, "tik_suresi": 0.03,
               "sonra_bekle": 0.15, "max_adim": 200, "ofset_x": 0, "ofset_y": 0,
-              "coklu_olcek": 1, "bolge": None, "kalibre": None, "yasak": [], "elle_ayar": 0, "daire": 1, "min_yaricap": 10, "max_yaricap": 80, "min_renk": 50, "daire_kesinlik": 0.8}
+              "coklu_olcek": 1, "bolge": None, "kalibre": None, "yasak": [], "elle_ayar": 0, "daire": 1, "min_yaricap": 10, "max_yaricap": 80, "min_renk": 50, "daire_kesinlik": 0.8, "renk": 1, "renk_tolerans": 12, "min_alan": 80}
 
 NOTLAR = """NOTLAR
 F8: Başlat / Durdur      F9: Acil durdur
@@ -52,6 +52,10 @@ Hedef eklemeye gerek yok. Önce 'Görme testi': yeşil halka sadece hedefte olma
 Hedefi görmüyor: daire_kesinlik 0.6, min_renk 25 yap.
 Fazla şey işaretliyor: daire_kesinlik 0.9, min_renk 80 yap.
 Boyut: min_yaricap / max_yaricap (piksel).
+
+RENK MODU (renk=1, varsayılan)
+Hedef ekle ile dairenin İÇİNDEN sıkı kırp. Her renk için bir örnek ekle.
+Görmüyor: renk_tolerans 18. Fazla şey işaretliyor: renk_tolerans 8, min_alan artır.
 
 SORUN ÇÖZME
 Fare köşeye/aşağı kaçıyor: 3D oyunda 3 ve 4. modu kullanma. F7 yap.
@@ -84,8 +88,15 @@ def gonder(flags, dx=0, dy=0):
 def goreli(mod, dx, dy):
     if mod[0] == "2":
         pydirectinput.moveRel(int(dx), int(dy), relative=True)
-    else:
-        gonder(0x0001, dx, dy)
+        return
+    # küçük adımlarla yavaş döndür: kalibrasyon ve nişan aynı şekilde hareket eder
+    n = max(1, int(np.ceil(max(abs(dx), abs(dy)) / 6)))
+    ox = oy = 0
+    for i in range(1, n + 1):
+        x, y = round(dx * i / n), round(dy * i / n)
+        gonder(0x0001, x - ox, y - oy)
+        ox, oy = x, y
+        time.sleep(0.003)
 
 def imlec(mod, x, y):
     if mod[0] == "3":
@@ -136,7 +147,41 @@ def daireler(kare, a):
                 sonuc.append((float(x), float(y), float(r)))
     return sonuc
 
+def renk_ogren(ornekler):
+    """Kırpılan hedef resimlerinin ortasındaki canlı renkleri çıkarır."""
+    renkler = []
+    for img in ornekler:
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+        canli = hsv[(hsv[:, 1] > 50) & (hsv[:, 2] > 50)]
+        if len(canli) < 10:
+            continue
+        h = int(np.bincount(canli[:, 0], minlength=180).argmax())
+        ayni = canli[np.abs((canli[:, 0].astype(int) - h + 90) % 180 - 90) <= 10]
+        renkler.append((h, float(np.median(ayni[:, 1])), float(np.median(ayni[:, 2]))))
+    return renkler
+
+def renkli_bul(kare, a):
+    hsv = cv2.cvtColor(kare, cv2.COLOR_BGR2HSV)
+    H, S, V = (hsv[:, :, i].astype(np.int16) for i in range(3))
+    maske = np.zeros(H.shape, np.uint8)
+    for h, sat, val in a["renkler"]:
+        maske[(np.abs((H - h + 90) % 180 - 90) <= a["renk_tolerans"])
+              & (S >= sat * 0.5) & (V >= val * 0.4)] = 255
+    maske = cv2.morphologyEx(maske, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    sonuc = []
+    for c in cv2.findContours(maske, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        alan = cv2.contourArea(c)
+        # yarım / çeyrek daire dışbükeydir; dağınık doku lekeleri elenir
+        if alan < a["min_alan"] or alan / max(1, cv2.contourArea(cv2.convexHull(c))) < 0.8:
+            continue
+        M = cv2.moments(c)
+        x, y = M["m10"] / M["m00"], M["m01"] / M["m00"]
+        sonuc.append((x, y, float(np.sqrt(alan / np.pi))))
+    return sonuc
+
 def bul(kare, liste, esik):
+    if isinstance(liste, dict) and liste.get("renk"):
+        return [(x, y) for x, y, _ in renkli_bul(kare, liste)]
     if isinstance(liste, dict):  # daire modu
         return [(x, y) for x, y, _ in daireler(kare, liste)]
     noktalar = []
@@ -259,6 +304,12 @@ class Uygulama:
         c.bind("<Button-1>", basla); c.bind("<B1-Motion>", ciz); c.bind("<ButtonRelease-1>", bitir)
         ust.bind("<Escape>", lambda e: ust.destroy()); ust.focus_force()
 
+    def _liste(self, a):
+        if a["renk"]:
+            r = renk_ogren(sablonlar(0))
+            return dict(a, renkler=r) if r else None
+        return dict(a) if a["daire"] else sablonlar(a["coklu_olcek"])
+
     def gorme_testi(self):
         self.durdur()
         if not self.kaydet():
@@ -270,7 +321,12 @@ class Uygulama:
         with mss.mss() as sct:
             kare = yakala(sct)
         bx, by, g, u = self.ayar["bolge"] or [0, 0, kare.shape[1], kare.shape[0]]
-        bulunan = daireler(kare[by:by+u, bx:bx+g], self.ayar)
+        liste = self._liste(self.ayar)
+        if not liste:
+            self.durum.set("Önce Hedef ekle ile daireyi seç.")
+            return
+        parca = kare[by:by+u, bx:bx+g]
+        bulunan = renkli_bul(parca, liste) if self.ayar["renk"] else daireler(parca, self.ayar)
         for x, y, r in bulunan:
             cv2.circle(kare, (int(x + bx), int(y + by)), int(r) + 3, (0, 255, 0), 3)
         ust = tk.Toplevel(self.root)
@@ -322,7 +378,10 @@ class Uygulama:
                     return
                 self.mesaj.put(f"Oyuna geç, nişanı hedefin yakınına getir: {i}")
                 time.sleep(1)
-            liste = dict(a) if a["daire"] else sablonlar(a["coklu_olcek"])
+            liste = self._liste(a)
+            if not liste:
+                self.mesaj.put("Önce Hedef ekle ile daireyi seç.")
+                return
             sonuc, gecikmeler = [], []
             with mss.mss() as sct:
                 m = sct.monitors[1]
@@ -386,7 +445,7 @@ class Uygulama:
             if self.ayar["kalibre"] != [self.ayar["mod"], m["width"], m["height"], "hedef"]:
                 self.durum.set("Önce kalibrasyon yap (F7) veya Ayarlar'da elle_ayar = 1 yap.")
                 return
-        liste = dict(self.ayar) if self.ayar["daire"] else sablonlar(self.ayar["coklu_olcek"])
+        liste = self._liste(self.ayar)
         if not liste:
             self.durum.set("Önce hedef ekle.")
             return
